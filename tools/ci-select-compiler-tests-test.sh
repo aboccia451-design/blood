@@ -3659,5 +3659,24 @@ check_select r52 "lld_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive_core/toolchain/lld_tests.blood
 EOF
 
+# 53. Editing std/sys/process/spawn.blood also selects std/rt/args_tests.blood,
+# which spawns a child with cmd.env = .None and non-UTF-8 environment entries.
+init_repo r53
+put_file r53 std/sys/process/spawn.blood 'fn sp() -> u32 { 1 }'
+put_file r53 std/sys/process/spawn_tests.blood 'test "sp" {}'
+put_file r53 std/rt/args_tests.blood 'test "a" {}'
+commit_all r53 base
+put_file r53 std/sys/process/spawn.blood 'fn sp() -> u32 { 2 }'
+commit_all r53 edit-spawn
+check_select r53 "spawn.blood selects spawn_tests and std/rt/args_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/args_tests.blood
+std/sys/process/spawn_tests.blood
+EOF
+put_file r53 std/sys/process/spawn_tests.blood 'test "sp2" {}'
+commit_all r53 edit-spawn-test
+check_select r53 "spawn_tests.blood edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+std/sys/process/spawn_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
