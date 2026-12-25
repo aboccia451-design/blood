@@ -3,7 +3,7 @@
 /// `ld.bfd` linker enforcement and warning verification.
 namespace bdev;
 
-priv const CI_CLEAN_ROOM_USAGE: str = "usage: blood-dev ci clean-room --blood BIN [--std-store DIR] [--root DIR] [--pkgs LIST] [--linker ld.bfd|default] [--keep-temp]\n\nCopies pkg/ into a temporary Git mirror tagged v<version>, adds each package to a fresh\nexternal consumer project via `blood pkg add`, and runs `blood check`, `blood build --dev`, and the compiled binary.\n\nExit codes: 0 ok, 1 pkg add/check/build/run/linker failure, 2 usage/setup error.\n"
+priv const CI_CLEAN_ROOM_USAGE: str = "usage: blood-dev ci clean-room --blood BIN [--std-store DIR] [--root DIR] [--pkgs LIST] [--linker ld.bfd|default] [--check-all-pkgs|--no-check-all-pkgs] [--keep-temp]\n\nCopies pkg/ into a temporary Git mirror tagged v<version>, adds each curated package to a fresh\nexternal consumer project via `blood pkg add`, runs `blood check`, `blood build --dev`, and executes\nthe compiled binary. When `--pkgs` is omitted (or `--check-all-pkgs` is passed), also locks and\n`blood check`s every publishable `pkg/**` package as a fetched external `.Blood` dependency against\nits own declared manifest `caps` ceiling.\n\nExit codes: 0 ok, 1 pkg add/lock/check/build/run/linker failure, 2 usage/setup error.\n"
 
 priv const CI_CLEAN_ROOM_CC_CANDIDATES: [str; 10] = [
     "clang-23", "clang-22", "clang-21", "clang-20",
@@ -167,9 +167,7 @@ priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 14] = [
     "BLOOD_LD", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD",
 ]
 
-/// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
-/// and pinning `BLOOD_CACHE_DIR` under the temp cache directory so Windows never falls through
-/// to inherited `LOCALAPPDATA`.
+/// Paths and optional overrides injected into clean-room child invocations.
 priv struct CiCleanRoomEnv {
     home: str,
     xdg: str,
@@ -179,6 +177,9 @@ priv struct CiCleanRoomEnv {
     bfd_wrapper: Option<str>,
 }
 
+/// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
+/// and pinning `BLOOD_CACHE_DIR` under the temp cache directory so Windows never falls through
+/// to inherited `LOCALAPPDATA`.
 priv fn ci_clean_room_build_env_from(base_env: [str], casing: EnvCase, spec: CiCleanRoomEnv) -> Vec<str> {
     let keys: Vec<str> = [
         "HOME", "USERPROFILE", "XDG_CACHE_HOME", "BLOOD_CACHE_DIR",
@@ -256,6 +257,8 @@ priv fn ci_clean_room_check_shell_path(label: str, path: str) -> Result<(), str>
 /// `--ld-path=...`, and `-Wl,--no-dependent-libraries` flags from Blood's link policy and pins
 /// the linker on link invocations to `ld_target`: via `--ld-path=<ld_target>` when `use_ld_path`
 /// is true, or `-fuse-ld=bfd -B<ld_target>` (where `ld_target` holds `ld.bfd`) when false.
+/// When `stamp_path` is `.Some(path)`, link invocations also write a marker file to `path` so the
+/// caller can verify the wrapper actually ran during linking (non-link compile/probe flags skip it).
 pub fn ci_clean_room_bfd_wrapper(real_cc: str, ld_target: str, use_ld_path: bool, stamp_path: Option<str> = .None) -> Result<str, str> {
     if ci_clean_room_check_shell_path("C compiler path", real_cc) is .Err(e) { return .Err(e) }
     if ci_clean_room_check_shell_path("linker path", ld_target) is .Err(e) { return .Err(e) }
@@ -436,6 +439,338 @@ priv fn ci_clean_room_finish(tmp: str, keep_temp: bool, code: u8) -> u8 needs { 
     code
 }
 
+/// Workspace packages under `pkg/` that are standalone C-ABI cdylib roots, test/example/oracle
+/// harnesses, or local-only `std.Unsafe` bindings and therefore cannot be imported as fetched
+/// external `.Blood` dependencies.
+priv const CI_CLEAN_ROOM_NON_EXTERNAL_PKGS: [str; 8] = [
+    "abi.export_tests",
+    "bsqlite.acid",
+    "bsqlite.cabi",
+    "jni",
+    "objc",
+    "ui.examples",
+    "ui.inbox.darwin",
+    "watch.cabi",
+]
+
+/// Canonical `Cap` variant names accepted in `package.blood` `caps: [...]`.
+priv const CI_CLEAN_ROOM_VALID_CAPS: [str; 10] = [
+    "Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler",
+]
+
+@derive(Copy, std.Eq)
+priv enum CiCleanRoomAllPkgsMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// One publishable `pkg/**` package's external-dependency manifest spec.
+priv struct CiCleanRoomPkgSpec {
+    name: str,
+    caps: Vec<str>,
+    allow_ffi: bool,
+    allow_callbacks: Vec<str>,
+}
+
+priv fn ci_clean_room_is_non_external_pkg(name: str) -> bool {
+    for ex in CI_CLEAN_ROOM_NON_EXTERNAL_PKGS {
+        if ex == name { return true }
+    }
+    false
+}
+
+priv fn ci_clean_room_cap_name_valid(cap: str) -> bool {
+    for v in CI_CLEAN_ROOM_VALID_CAPS {
+        if v == cap { return true }
+    }
+    false
+}
+
+priv fn ci_clean_room_is_callback_ident(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    let first_ok: bool = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_'
+    if !first_ok { return false }
+    let i: u64 = 1u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ci_clean_room_str_order(a: str, b: str) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn ci_clean_room_spec_order(a: CiCleanRoomPkgSpec, b: CiCleanRoomPkgSpec) -> std.Ordering {
+    ci_clean_room_str_order(a.name, b.name)
+}
+
+priv fn ci_clean_room_collect_manifests(
+    dir: str,
+    rel_prefix: str,
+    depth: u64,
+    mut active: Vec<std.sys.FileId>,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 64u64 { fail std.sys.io(std.sys.IoKind.Invalid, dir) }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for entry in std.sys.Fs.list(dir)? {
+        if ci_clean_room_skip_name(entry.name) { continue }
+        let full: str = std.path.join_in(flavor, dir, entry.name)
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                let st: std.sys.Stat = std.sys.Fs.stat(full)?
+                let fid: Option<std.sys.FileId> = std.sys.Stat.file_id(st)
+                if fid is .Some(id) {
+                    for a in active.view_of() {
+                        if a.dev == id.dev && a.low == id.low && a.high == id.high {
+                            fail std.sys.io(std.sys.IoKind.Invalid, full)
+                        }
+                    }
+                    active.push(id)
+                }
+                let next_rel: str = if rel_prefix.len == 0u64 { entry.name.clone() } else { "${rel_prefix}/${entry.name}" }
+                ci_clean_room_collect_manifests(full, next_rel, depth + 1u64, mut active, mut out)?
+                if fid is .Some(_) && active.len() > 0u64 { active.truncate(active.len() - 1u64) }
+            },
+            std.sys.FileKind.File => {
+                if entry.name == "package.blood" && rel_prefix.len > 0u64 {
+                    out.push(("pkg/${rel_prefix}", full))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Discovers and parses every publishable `pkg/**/package.blood` manifest under `mirror_pkg`,
+/// returning sorted external-dep specs (or an error on parse error, invalid/duplicate name,
+/// unknown cap, or zero publishable packages).
+priv fn ci_clean_room_discover_publishable_pkgs(mirror_pkg: str) -> Result<Vec<CiCleanRoomPkgSpec>, str> needs { std.sys.Fs } {
+    let found: Vec<(str, str)> = []
+    let walk: Result<(), str> = try {
+        let active: Vec<std.sys.FileId> = []
+        ci_clean_room_collect_manifests(mirror_pkg, "", 0u64, mut active, mut found)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed scanning pkg manifests at ${path}: ${kind}"),
+    }
+    if walk is .Err(e) { return .Err(e) }
+    let seen: Set<str> = Set.new<str>()
+    let specs: Vec<CiCleanRoomPkgSpec> = []
+    for pair in found.view_of() {
+        let rel_dir: str = pair.0
+        let manifest_path: str = pair.1
+        let text: str = match release_read_text(manifest_path) {
+            .Ok(t) => t,
+            .Err(e) => return .Err("failed reading ${rel_dir}/package.blood: ${e}"),
+        }
+        let m: KaizenManifest = kaizen_parse_manifest(rel_dir, text)
+        if m.errors.len() > 0u64 {
+            return .Err("malformed manifest ${rel_dir}/package.blood: ${m.errors[0u64]}")
+        }
+        let pkg_name: str = match m.name {
+            .Some(n) => n,
+            .None => return .Err("missing package name in ${rel_dir}/package.blood"),
+        }
+        if !ci_clean_room_valid_pkg_name(pkg_name) {
+            return .Err("invalid package name '${pkg_name}' in ${rel_dir}/package.blood")
+        }
+        if !seen.insert(pkg_name.clone()) {
+            return .Err("duplicate package name '${pkg_name}' at ${rel_dir}/package.blood")
+        }
+        for c in m.caps.view_of() {
+            if !ci_clean_room_cap_name_valid(c) {
+                return .Err("unknown capability '.${c}' in ${rel_dir}/package.blood")
+            }
+        }
+        if ci_clean_room_is_non_external_pkg(pkg_name) { continue }
+        specs.push(CiCleanRoomPkgSpec {
+            name: pkg_name,
+            caps: m.caps,
+            allow_ffi: m.has_ffi || m.dep_allow_ffi,
+            allow_callbacks: [],
+        })
+    }
+    if specs.len() == 0u64 {
+        return .Err("no publishable packages discovered under ${mirror_pkg}")
+    }
+    specs.sort_by(ci_clean_room_spec_order)
+    .Ok(specs)
+}
+
+/// Renders the synthetic consumer `package.blood` listing every publishable `pkg/**` package
+/// as a direct `.Blood` external dependency with its exact declared `caps` and `allow_ffi`.
+priv fn ci_clean_room_all_pkgs_manifest(specs: [CiCleanRoomPkgSpec]) -> str {
+    let out: str = "Package {\n    name: \"clean_room_all_pkgs\"\n    version: \"0.1.0\"\n    entry: \"clean_room_all_pkgs.main\"\n    deps: [\n"
+    for sp in specs {
+        out.push("        Dep { name: \"${sp.name}\", source: .Blood")
+        if sp.caps.len() > 0u64 {
+            let dot_caps: Vec<str> = []
+            for c in sp.caps.view_of() { dot_caps.push(".${c}") }
+            out.push(", caps: [${std.text.join(dot_caps, ", ")}]")
+        }
+        if sp.allow_ffi {
+            out.push(", allow_ffi: true")
+        }
+        if sp.allow_callbacks.len() > 0u64 {
+            let quoted: Vec<str> = []
+            for cb in sp.allow_callbacks.view_of() { quoted.push("\"${cb}\"") }
+            out.push(", allow_callbacks: [${std.text.join(quoted, ", ")}]")
+        }
+        out.push(" }\n")
+    }
+    out.push("    ]\n}\n")
+    out
+}
+
+priv fn ci_clean_room_parse_quoted_callbacks(inner: str) -> Option<Vec<str>> {
+    let trimmed: str = std.text.trim(inner)
+    if trimmed.len == 0u64 { return .None }
+    let cbs: Vec<str> = []
+    for raw_item in trimmed.split(",") {
+        let item: str = std.text.trim(raw_item)
+        if item.len < 3u64 || item.byte(0u64) != '"' || item.byte(item.len - 1u64) != '"' {
+            return .None
+        }
+        let ident: str = item[1u64..item.len - 1u64].clone()
+        if !ci_clean_room_is_callback_ident(ident) { return .None }
+        cbs.push(ident)
+    }
+    if cbs.len() == 0u64 { return .None }
+    .Some(cbs)
+}
+
+/// Parses `blood pkg lock` authority-approval output strictly for direct callback-only approvals
+/// (`  direct dependency '<name>' requires allow_callbacks: [...]`). Returns `.None` (fail closed)
+/// if any line requests `caps`, `allow_ffi`, transitive `Grant`s, test escalations, unknown
+/// package names, invalid callback identifiers, or an unrecognized authority entry.
+priv fn ci_clean_room_extract_callback_only_approvals(
+    output: str,
+    known_names: [str],
+) -> Option<Vec<(str, Vec<str>)>> {
+    if !output.contains("authority approval required (no files modified)") { return .None }
+    let in_section: bool = false
+    let known_set: Set<str> = Set.new<str>()
+    for kn in known_names { let _ = known_set.insert(kn.clone()) }
+    let seen: Set<str> = Set.new<str>()
+    let approvals: Vec<(str, Vec<str>)> = []
+    let pfx: str = "  direct dependency '"
+    let mid: str = "' requires allow_callbacks: ["
+    for raw in std.text.lines(output) {
+        let line: str = if raw.len > 0u64 && raw.byte(raw.len - 1u64) == '\r' {
+            raw[0u64..raw.len - 1u64].clone()
+        } else {
+            raw.clone()
+        }
+        if !in_section {
+            if line.contains("authority approval required (no files modified)") {
+                in_section = true
+            }
+            continue
+        }
+        if line.len == 0u64 { continue }
+        if line.starts_with("    manifest: ") || line.starts_with("    grants: ") || line.starts_with("    flags: ") {
+            continue
+        }
+        if !line.starts_with(pfx) { return .None }
+        let rest: str = line[pfx.len..line.len].clone()
+        let sep_pos: u64 = match std.text.find_sub_in(rest, 0u64, rest.len, mid) {
+            .Some(pos) => pos,
+            .None => return .None,
+        }
+        if !rest.ends_with("]") { return .None }
+        let dep_name: str = rest[0u64..sep_pos].clone()
+        if !known_set.contains(dep_name) || !seen.insert(dep_name.clone()) { return .None }
+        let inner_start: u64 = sep_pos + mid.len
+        let inner: str = rest[inner_start..rest.len - 1u64].clone()
+        let cbs: Vec<str> = match ci_clean_room_parse_quoted_callbacks(inner) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        approvals.push((dep_name, cbs))
+    }
+    if approvals.len() == 0u64 { return .None }
+    .Some(approvals)
+}
+
+/// Locks and `blood check`s every publishable `pkg/**` package as a fetched external `.Blood`
+/// dependency in `<tmp>/all-pkgs`, verifying each package's manifest `caps` covers all non-test
+/// declared `needs`. Returns `.Ok(count)` on success or `.Err((exit_code, msg))` on failure.
+priv fn ci_clean_room_run_all_pkgs_check(
+    blood_bin: str,
+    mirror_pkg: str,
+    all_pkgs_dir: str,
+    env: [str],
+) -> Result<u64, (u8, str)> needs { std.sys.Fs, std.sys.Process } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let specs: Vec<CiCleanRoomPkgSpec> = match ci_clean_room_discover_publishable_pkgs(mirror_pkg) {
+        .Ok(s) => s,
+        .Err(e) => return .Err((1u8, "all-pkgs discovery failed: ${e}")),
+    }
+    let mk: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(all_pkgs_dir)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed creating all-pkgs dir ${path}: ${kind}"),
+    }
+    if mk is .Err(e) { return .Err((2u8, e)) }
+    let main_path: str = std.path.join_in(flavor, all_pkgs_dir, "main.blood")
+    if release_write(main_path, "namespace clean_room_all_pkgs;\n\npub fn main() {\n}\n") is .Err(e) {
+        return .Err((2u8, e))
+    }
+    let manifest_path: str = std.path.join_in(flavor, all_pkgs_dir, "package.blood")
+    if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
+        return .Err((2u8, e))
+    }
+    let lock1: CiRun = ci_exec(blood_bin, ["pkg", "lock"], all_pkgs_dir, .Some(env))
+    if !lock1.spawned {
+        return .Err((2u8, "all-pkgs `blood pkg lock` failed to spawn: ${ci_first_output(lock1.stderr, lock1.stdout)}"))
+    }
+    if lock1.code != 0u64 {
+        let combined: str = "${lock1.stderr}\n${lock1.stdout}"
+        let known: Vec<str> = []
+        for sp in specs.view_of() { known.push(sp.name.clone()) }
+        match ci_clean_room_extract_callback_only_approvals(combined, known.view_of()) {
+            .None => {
+                let detail: str = ci_first_output(lock1.stderr, lock1.stdout)
+                return .Err((1u8, "all-pkgs `blood pkg lock` failed (exit=${lock1.code}): ${detail}"))
+            },
+            .Some(approvals) => {
+                for pair in approvals {
+                    let i: u64 = 0u64
+                    while i < specs.len() {
+                        if specs[i].name == pair.0 {
+                            specs[i].allow_callbacks = pair.1.clone()
+                            break
+                        }
+                        i += 1u64
+                    }
+                }
+                if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
+                    return .Err((2u8, e))
+                }
+                let lock2: CiRun = ci_exec(blood_bin, ["pkg", "lock"], all_pkgs_dir, .Some(env))
+                if !lock2.spawned || lock2.code != 0u64 {
+                    let detail: str = ci_first_output(lock2.stderr, lock2.stdout)
+                    return .Err((if lock2.spawned { 1u8 } else { 2u8 }, "all-pkgs `blood pkg lock` failed after callback approval (exit=${lock2.code}): ${detail}"))
+                }
+            },
+        }
+    }
+    let chk: CiRun = ci_exec(blood_bin, ["check"], all_pkgs_dir, .Some(env))
+    if !chk.spawned || chk.code != 0u64 {
+        let detail: str = ci_first_output(chk.stderr, chk.stdout)
+        return .Err((if chk.spawned { 1u8 } else { 2u8 }, "all-pkgs external-dep `blood check` failed (exit=${chk.code}):\n${detail}"))
+    }
+    .Ok(specs.len())
+}
+
 /// Runs `bdev ci clean-room`.
 pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
     let blood_opt: Option<str> = .None
@@ -443,6 +778,7 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
     let root: str = "."
     let pkgs_opt: Option<str> = .None
     let linker: str = "default"
+    let all_pkgs_mode: CiCleanRoomAllPkgsMode = .Auto
     let keep_temp: bool = false
     let i: u64 = 0u64
     while i < args.len {
@@ -482,6 +818,12 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
             i += 2u64
         } else if ci_split_flag_eq(tok, "--linker") is .Some(v) {
             linker = v
+            i += 1u64
+        } else if tok == "--check-all-pkgs" {
+            all_pkgs_mode = .Always
+            i += 1u64
+        } else if tok == "--no-check-all-pkgs" {
+            all_pkgs_mode = .Never
             i += 1u64
         } else if tok == "--keep-temp" {
             keep_temp = true
@@ -702,7 +1044,25 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
         if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
         return ci_clean_room_finish(tmp, keep_temp, if exec_bin.spawned { 1u8 } else { 2u8 })
     }
+    let run_all_pkgs: bool = match all_pkgs_mode {
+        .Always => true,
+        .Never => false,
+        .Auto => pkgs_opt is .None,
+    }
     let joined: str = std.text.join(pkgs, ",")
+    if run_all_pkgs {
+        let all_pkgs_dir: str = std.path.join_in(flavor, tmp, "all-pkgs")
+        match ci_clean_room_run_all_pkgs_check(blood_bin, mirror_pkg, all_pkgs_dir, env.view_of()) {
+            .Ok(checked_count) => {
+                let _ = ci_write_out("clean-room: ok (tag=${tag}, pkgs=${joined}, checked_all=${checked_count}, linker=${linker})\n")
+                return ci_clean_room_finish(tmp, keep_temp, 0u8)
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("clean-room: ${err.1}")
+                return ci_clean_room_finish(tmp, keep_temp, err.0)
+            },
+        }
+    }
     let _ = ci_write_out("clean-room: ok (tag=${tag}, pkgs=${joined}, linker=${linker})\n")
     ci_clean_room_finish(tmp, keep_temp, 0u8)
 }

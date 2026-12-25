@@ -1161,6 +1161,131 @@ test "run_ci_pkg_tests: --max fails closed on overflow/zero and per-member zero-
     assert ok
 }
 
+test "kaizen_parse_manifest: extracts top-level caps, ffi, and dep allow_ffi without test_caps/test_deps bleed" {
+    let m1: KaizenManifest = kaizen_parse_manifest(
+        "pkg/demo",
+        "Package {\n    name: \"demo\"\n    caps: [.Clock, Cap.Fs]\n    test_caps: [.Env, .Net]\n    deps: [Dep { name: \"tls\", caps: [.Fs], allow_ffi: true }]\n    test_deps: [Dep { name: \"verify\", caps: [.Process], allow_ffi: true }]\n    ffi: .Some { value: Ffi { symbols: [\"f\"] } }\n}\n",
+    )
+    assert m1.errors.len() == 0u64
+    assert m1.name == .Some("demo")
+    assert m1.caps.len() == 2u64 && m1.caps[0u64] == "Clock" && m1.caps[1u64] == "Fs"
+    assert m1.has_ffi
+    assert m1.dep_allow_ffi
+
+    let m2: KaizenManifest = kaizen_parse_manifest(
+        "pkg/pure",
+        "Package {\n    name: \"pure\"\n    caps: []\n    test_caps: [.Env]\n    test_deps: [Dep { name: \"ui\", allow_ffi: true }]\n    ffi: .None\n}\n",
+    )
+    assert m2.errors.len() == 0u64
+    assert m2.caps.len() == 0u64
+    assert !m2.has_ffi
+    assert !m2.dep_allow_ffi
+
+    let m3: KaizenManifest = kaizen_parse_manifest(
+        "pkg/opt_none",
+        "Package { name: \"opt_none\", ffi: Option.None }\n",
+    )
+    assert m3.errors.len() == 0u64 && !m3.has_ffi && !m3.dep_allow_ffi
+
+    let m4: KaizenManifest = kaizen_parse_manifest(
+        "pkg/direct_ffi",
+        "Package { name: \"direct_ffi\", ffi: Ffi { symbols: [\"s\"] } }\n",
+    )
+    assert m4.errors.len() == 0u64 && m4.has_ffi
+}
+
+test "ci_clean_room_all_pkgs_manifest and callback-only approval parser fail closed on caps/ffi/transitive" {
+    let specs: Vec<CiCleanRoomPkgSpec> = [
+        CiCleanRoomPkgSpec { name: "alpha", caps: [], allow_ffi: false, allow_callbacks: [] },
+        CiCleanRoomPkgSpec { name: "beta", caps: ["Clock", "Fs"], allow_ffi: true, allow_callbacks: ["beta_cb"] },
+    ]
+    let rendered: str = ci_clean_room_all_pkgs_manifest(specs.view_of())
+    assert rendered.contains("Dep { name: \"alpha\", source: .Blood }")
+    assert rendered.contains("Dep { name: \"beta\", source: .Blood, caps: [.Clock, .Fs], allow_ffi: true, allow_callbacks: [\"beta_cb\"] }")
+
+    let known: [str; 2] = ["diff", "ui"]
+    let ok_out: str = "pkg: callback not approved\nauthority approval required (no files modified):\n  direct dependency 'diff' requires allow_callbacks: [\"blood_diff_lines\", \"blood_diff_patch\"]\n    manifest: Dep { name: \"diff\", source: .Blood, allow_ffi: true, allow_callbacks: [\"blood_diff_lines\", \"blood_diff_patch\"] }\n  direct dependency 'ui' requires allow_callbacks: [\"blood_ui_live_relayout_cb\"]\n    manifest: Dep { name: \"ui\", source: .Blood, allow_ffi: true, allow_callbacks: [\"blood_ui_live_relayout_cb\"] }\n"
+    match ci_clean_room_extract_callback_only_approvals(ok_out, known) {
+        .Some(v) => {
+            assert v.len() == 2u64
+            assert v[0u64].0 == "diff" && v[0u64].1.len() == 2u64 && v[0u64].1[0u64] == "blood_diff_lines"
+            assert v[1u64].0 == "ui" && v[1u64].1.len() == 1u64 && v[1u64].1[0u64] == "blood_ui_live_relayout_cb"
+        },
+        .None => assert false,
+    }
+
+    // Any cap, allow_ffi, transitive Grant, test escalation, unknown dep, or bad callback must fail closed.
+    let cap_out: str = "authority approval required (no files modified):\n  direct dependency 'diff' requires caps: [.Fs], allow_callbacks: [\"cb\"]\n"
+    assert ci_clean_room_extract_callback_only_approvals(cap_out, known) is .None
+    let ffi_out: str = "authority approval required (no files modified):\n  direct dependency 'diff' requires allow_ffi: true, allow_callbacks: [\"cb\"]\n"
+    assert ci_clean_room_extract_callback_only_approvals(ffi_out, known) is .None
+    let trans_out: str = "authority approval required (no files modified):\n  direct dependency 'diff' requires allow_callbacks: [\"cb\"]\n  transitive dependency 'sub' (via diff -> sub) requires caps: [.Env]\n"
+    assert ci_clean_room_extract_callback_only_approvals(trans_out, known) is .None
+    let unk_out: str = "authority approval required (no files modified):\n  direct dependency 'ghost' requires allow_callbacks: [\"cb\"]\n"
+    assert ci_clean_room_extract_callback_only_approvals(unk_out, known) is .None
+    let bad_cb: str = "authority approval required (no files modified):\n  direct dependency 'diff' requires allow_callbacks: [\"bad-cb\"]\n"
+    assert ci_clean_room_extract_callback_only_approvals(bad_cb, known) is .None
+}
+
+test "run_ci_clean_room --check-all-pkgs: discovers publishable pkgs, retries callback-only lock, fails closed on caps/check" {
+    if std.os.windows() {
+        assert ci_clean_room_is_non_external_pkg("objc")
+        assert !ci_clean_room_is_non_external_pkg("toml")
+        return
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let ok: bool = provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys, std.sys.SystemStdio } {
+        let tmp_res: Result<str, str> = ci_make_temp_dir("bdev-cr-all-pkgs")
+        if tmp_res is .Ok(tmp) {
+            let repo: str = std.path.join_in(flavor, tmp, "repo")
+            let pkg_toml: str = std.path.join_in(flavor, repo, "pkg/toml")
+            let pkg_tls_io: str = std.path.join_in(flavor, repo, "pkg/tls/io")
+            let pkg_objc: str = std.path.join_in(flavor, repo, "pkg/objc")
+            let seen_manifest: str = std.path.join_in(flavor, tmp, "seen-all-pkgs.txt")
+            let fb_ok: str = std.path.join_in(flavor, tmp, "fb-all-ok")
+            let fb_cap_esc: str = std.path.join_in(flavor, tmp, "fb-all-cap")
+            let fb_chk_fail: str = std.path.join_in(flavor, tmp, "fb-all-chk-fail")
+            let mk: bool = try {
+                std.sys.Fs.make_dir_all(pkg_toml)?
+                std.sys.Fs.make_dir_all(pkg_tls_io)?
+                std.sys.Fs.make_dir_all(pkg_objc)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let ok_m1: bool = release_write(std.path.join_in(flavor, pkg_toml, "package.blood"), "Package { name: \"toml\", caps: [], ffi: Ffi { symbols: [\"t_cb\"] } }\n") is .Ok(_)
+            let ok_m2: bool = release_write(std.path.join_in(flavor, pkg_tls_io, "package.blood"), "Package { name: \"tls.io\", caps: [.Fs, .Net] }\n") is .Ok(_)
+            let ok_m3: bool = release_write(std.path.join_in(flavor, pkg_objc, "package.blood"), "Package { name: \"objc\", caps: [] }\n") is .Ok(_)
+            let seen_q: str = ci_sh_single_quote(seen_manifest)
+            let fb_ok_src: str = "#!/bin/sh\nset -eu\nif [ \"$$1\" = \"--version\" ]; then printf 'blood 0.0.23\\n'; exit 0; fi\nif [ \"$$1\" = \"pkg\" ] && [ \"$$2\" = \"lock\" ]; then\n    if ! grep -q 'allow_callbacks' package.blood; then\n        printf 'pkg: callback t_cb is not approved\\nauthority approval required (no files modified):\\n  direct dependency '\\''toml'\\'' requires allow_callbacks: [\"t_cb\"]\\n' >&2\n        exit 1\n    fi\n    cp package.blood ${seen_q}\n    exit 0\nfi\nif [ \"$$1\" = \"build\" ]; then\n    out=\"\"\n    while [ \"$$#\" -gt 0 ]; do\n        if [ \"$$1\" = \"-o\" ]; then shift; out=\"$$1\"; break; fi\n        shift\n    done\n    printf '#!/bin/sh\\nexit 0\\n' > \"$$out\"\n    chmod +x \"$$out\"\nfi\nexit 0\n"
+            let fb_cap_src: str = "#!/bin/sh\nset -eu\nif [ \"$$1\" = \"--version\" ]; then printf 'blood 0.0.23\\n'; exit 0; fi\nif [ \"$$1\" = \"pkg\" ] && [ \"$$2\" = \"lock\" ]; then\n    printf 'authority approval required (no files modified):\\n  direct dependency '\\''toml'\\'' requires caps: [.Env]\\n' >&2\n    exit 1\nfi\nif [ \"$$1\" = \"build\" ]; then\n    out=\"\"\n    while [ \"$$#\" -gt 0 ]; do\n        if [ \"$$1\" = \"-o\" ]; then shift; out=\"$$1\"; break; fi\n        shift\n    done\n    printf '#!/bin/sh\\nexit 0\\n' > \"$$out\"\n    chmod +x \"$$out\"\nfi\nexit 0\n"
+            let fb_chk_src: str = "#!/bin/sh\nset -eu\nif [ \"$$1\" = \"--version\" ]; then printf 'blood 0.0.23\\n'; exit 0; fi\nif [ \"$$1\" = \"check\" ] && grep -q 'clean_room_all_pkgs' package.blood; then\n    printf '[check] rejected service_wiring: external cap ceiling exceeded\\n' >&2\n    exit 1\nfi\nif [ \"$$1\" = \"build\" ]; then\n    out=\"\"\n    while [ \"$$#\" -gt 0 ]; do\n        if [ \"$$1\" = \"-o\" ]; then shift; out=\"$$1\"; break; fi\n        shift\n    done\n    printf '#!/bin/sh\\nexit 0\\n' > \"$$out\"\n    chmod +x \"$$out\"\nfi\nexit 0\n"
+            let ok_f1: bool = ci_write_executable(fb_ok, fb_ok_src) is .Ok(_)
+            let ok_f2: bool = ci_write_executable(fb_cap_esc, fb_cap_src) is .Ok(_)
+            let ok_f3: bool = ci_write_executable(fb_chk_fail, fb_chk_src) is .Ok(_)
+            let res: bool = if mk && ok_m1 && ok_m2 && ok_m3 && ok_f1 && ok_f2 && ok_f3 {
+                let rc_ok: u8 = run_ci_clean_room(["--blood", fb_ok, "--root", repo.clone(), "--pkgs", "toml", "--check-all-pkgs"])
+                let seen_txt: str = match release_read_text(seen_manifest) { .Ok(v) => v, .Err(_) => "" }
+                let rc_cap: u8 = run_ci_clean_room(["--blood", fb_cap_esc, "--root", repo.clone(), "--pkgs", "toml", "--check-all-pkgs"])
+                let rc_chk: u8 = run_ci_clean_room(["--blood", fb_chk_fail, "--root", repo, "--pkgs", "toml", "--check-all-pkgs"])
+                rc_ok == 0u8
+                    && seen_txt.contains("Dep { name: \"tls.io\", source: .Blood, caps: [.Fs, .Net] }")
+                    && seen_txt.contains("Dep { name: \"toml\", source: .Blood, allow_ffi: true, allow_callbacks: [\"t_cb\"] }")
+                    && !seen_txt.contains("\"objc\"")
+                    && rc_cap == 1u8
+                    && rc_chk == 1u8
+            } else {
+                false
+            }
+            ci_remove_tree_quiet(tmp)
+            res
+        } else {
+            false
+        }
+    }
+    assert ok
+}
+
 // ---- api_diff.blood -------------------------------------------------------------------------
 
 test "ci_api_validate_snapshot: raw identifiers, header-only rejection, and --strict" {

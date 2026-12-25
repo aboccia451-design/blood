@@ -10,6 +10,9 @@ namespace bdev;
 pub struct KaizenManifest {
     dir: str,
     name: Option<str>,
+    caps: Vec<str>,
+    has_ffi: bool,
+    dep_allow_ffi: bool,
     deps: Vec<str>,
     dep_srcs: Vec<Option<str>>,
     dep_no_name: bool,
@@ -36,6 +39,9 @@ priv enum KzStrMode {
 priv struct KzManState {
     priv filename: str,
     priv name: Option<str>,
+    priv caps: Vec<str>,
+    priv has_ffi: bool,
+    priv dep_allow_ffi: bool,
     priv deps: Vec<str>,
     priv dep_srcs: Vec<Option<str>>,
     priv dep_no_name: bool,
@@ -43,6 +49,9 @@ priv struct KzManState {
     priv stack: Vec<u8>,
     priv saw_pkg_root: bool,
     priv in_pkg_root: bool,
+    priv in_caps: bool,
+    priv caps_depth: u64,
+    priv ffi_state: u8,
     priv saw_deps: bool,
     priv in_deps: bool,
     priv deps_depth: u64,
@@ -95,9 +104,33 @@ priv fn kz_emit_tok(mut st: KzManState, kind: KzTok, tok: str, has_esc: bool) {
             st.cur_dep_src_state = 0u8
         }
     }
+    // Advance top-level `ffi:` variant state machine (ignore `.None` / `Option.None`).
+    if st.in_pkg_root && depth == 1u64 && st.ffi_state > 0u8 {
+        if st.ffi_state == 2u8 {
+            if kind == KzTok.Punct && tok == "." {
+                st.ffi_state = 3u8
+            } else {
+                st.has_ffi = true
+                st.ffi_state = 0u8
+            }
+        } else {
+            if !(kind == KzTok.Word && tok == "None") {
+                st.has_ffi = true
+            }
+            st.ffi_state = 0u8
+        }
+    }
+    // Collect top-level `caps: [.Fs, Cap.Clock, ...]` items.
+    if st.in_caps && depth == st.caps_depth && kind == KzTok.Word && st.prev1_kind == KzTok.Punct && st.prev1 == "." {
+        if !st.caps.contains(tok) {
+            st.caps.push(tok.clone())
+        }
+    }
     // Check Dep fields before delimiter dispatch mutates depth.
     if st.in_dep && depth == st.dep_depth && st.prev2_kind == KzTok.Word && st.prev1_kind == KzTok.Punct && st.prev1 == ":" {
-        if kz_is_non_ws_src(st.prev2) {
+        if st.prev2 == "allow_ffi" && kind == KzTok.Word && tok == "true" {
+            st.dep_allow_ffi = true
+        } else if kz_is_non_ws_src(st.prev2) {
             let idx: u64 = st.dep_srcs.len() - 1u64
             if kind == KzTok.Punct && tok == "." {
                 st.cur_dep_src_state = 3u8
@@ -139,6 +172,16 @@ priv fn kz_emit_tok(mut st: KzManState, kind: KzTok, tok: str, has_esc: bool) {
         } else if !(kind == KzTok.Punct && tok == "[") {
             st.errors.push("Package deps must be a list literal in ${st.filename}:${st.line_num}")
         }
+    } else if st.in_pkg_root && depth == 1u64 && st.prev2_kind == KzTok.Word && st.prev2 == "ffi" && st.prev1_kind == KzTok.Punct && st.prev1 == ":" {
+        if kind == KzTok.Punct && tok == "." {
+            st.ffi_state = 1u8
+        } else if kind == KzTok.Word && tok == "Option" {
+            st.ffi_state = 2u8
+        } else if kind == KzTok.Word && tok == "None" {
+            st.ffi_state = 0u8
+        } else {
+            st.has_ffi = true
+        }
     }
 
     if kind == KzTok.Punct && (tok == "{" || tok == "[" || tok == "(") {
@@ -173,6 +216,9 @@ priv fn kz_emit_tok(mut st: KzManState, kind: KzTok, tok: str, has_esc: bool) {
                 st.deps_depth = nd
                 st.expect_dep_brace = false
                 st.saw_dep_comma = true
+            } else if st.in_pkg_root && nd == 2u64 && !st.in_deps && !st.in_caps && st.prev2_kind == KzTok.Word && st.prev2 == "caps" && st.prev1_kind == KzTok.Punct && st.prev1 == ":" {
+                st.in_caps = true
+                st.caps_depth = nd
             } else if st.in_deps && nd == st.deps_depth + 1u64 && !st.in_dep {
                 st.errors.push("unexpected list inside deps list in ${st.filename}:${st.line_num}")
             }
@@ -206,6 +252,9 @@ priv fn kz_emit_tok(mut st: KzManState, kind: KzTok, tok: str, has_esc: bool) {
                 st.need_sep = true
                 st.sep_depth = depth - 1u64
                 st.sep_line = st.line_num
+            } else if st.in_caps && depth == st.caps_depth {
+                st.in_caps = false
+                st.caps_depth = 0u64
             } else if st.in_pkg_root && depth == 1u64 {
                 st.in_pkg_root = false
             }
@@ -251,6 +300,9 @@ pub fn kaizen_parse_manifest(dir: str, text: str) -> KaizenManifest {
     let st: KzManState = KzManState {
         filename: "${dir}/package.blood",
         name: .None,
+        caps: [],
+        has_ffi: false,
+        dep_allow_ffi: false,
         deps: [],
         dep_srcs: [],
         dep_no_name: false,
@@ -258,6 +310,9 @@ pub fn kaizen_parse_manifest(dir: str, text: str) -> KaizenManifest {
         stack: [],
         saw_pkg_root: false,
         in_pkg_root: false,
+        in_caps: false,
+        caps_depth: 0u64,
+        ffi_state: 0u8,
         saw_deps: false,
         in_deps: false,
         deps_depth: 0u64,
@@ -453,6 +508,9 @@ pub fn kaizen_parse_manifest(dir: str, text: str) -> KaizenManifest {
     KaizenManifest {
         dir: dir.clone(),
         name: st.name,
+        caps: st.caps,
+        has_ffi: st.has_ffi,
+        dep_allow_ffi: st.dep_allow_ffi,
         deps: st.deps,
         dep_srcs: st.dep_srcs,
         dep_no_name: st.dep_no_name,
